@@ -8,6 +8,11 @@
  *   1. wp-config.php constants  (FNZ_SMTP_HOST, FNZ_SMTP_PORT, …)
  *   2. Admin UI settings        (stored in wp_options as 'fnz_smtp_config')
  *   3. No SMTP → wp_mail() uses PHP mail() as-is
+ *
+ * Recipients (first match wins):
+ *   1. FNZ_FORMS_REDIRECT_TO constant / 'fnz_forms_redirect_to' filter (test mode: everything goes there)
+ *   2. Admin UI override per form (wp_options 'fnz_forms_recipients')
+ *   3. "to" in the form configuration
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -43,6 +48,44 @@ add_action( 'phpmailer_init', static function ( PHPMailer\PHPMailer\PHPMailer $m
 	$mailer->Password   = $pass;
 } );
 
+// ── Recipients ────────────────────────────────────────────────────────────────
+
+/**
+ * Normalise "a@x.it, b@x.it" into a clean comma-separated list of valid addresses.
+ */
+function fnz_forms_clean_addresses( string $raw ): string {
+	$list = array_filter( array_map( 'sanitize_email', array_map( 'trim', explode( ',', $raw ) ) ) );
+	return implode( ',', $list );
+}
+
+/**
+ * Where a form is delivered: the admin override for that form, else "to" from the config.
+ */
+function fnz_forms_recipient( string $form_id, array $form ): string {
+
+	$overrides = get_option( 'fnz_forms_recipients', [] );
+	$raw       = ! empty( $overrides[ $form_id ] ) ? (string) $overrides[ $form_id ] : (string) ( $form['to'] ?? '' );
+	$to        = fnz_forms_clean_addresses( $raw );
+
+	/**
+	 * Filter the recipient(s) of a form.
+	 *
+	 * @param string $to       Comma-separated addresses.
+	 * @param string $form_id
+	 * @param array  $form
+	 */
+	return (string) apply_filters( 'fnz_forms_recipient', $to, $form_id, $form );
+}
+
+/**
+ * Test mode: when set, every email goes to this address instead of the real recipient.
+ * Define FNZ_FORMS_REDIRECT_TO in wp-config.php on staging.
+ */
+function fnz_forms_redirect_to(): string {
+	$to = defined( 'FNZ_FORMS_REDIRECT_TO' ) ? (string) FNZ_FORMS_REDIRECT_TO : '';
+	return fnz_forms_clean_addresses( (string) apply_filters( 'fnz_forms_redirect_to', $to ) );
+}
+
 // ── Main send function ────────────────────────────────────────────────────────
 
 /**
@@ -52,25 +95,38 @@ add_action( 'phpmailer_init', static function ( PHPMailer\PHPMailer\PHPMailer $m
  * @param string $form_id Form ID (used in fallback subject).
  * @param array  $data    Sanitized field data:
  *                        [ 'field_id' => [ 'label' => '...', 'value' => '...' ] ]
+ * @param array  $context Resolved context (see fnz_forms_resolve_context()), may be empty.
  *
  * @return bool  True on success, false on failure.
  */
-function fnz_send_mail( array $form, string $form_id, array $data ): bool {
+function fnz_send_mail( array $form, string $form_id, array $data, array $context = [] ): bool {
 
-	$to = sanitize_email( $form['to'] ?? '' );
+	$intended = fnz_forms_recipient( $form_id, $form );
 
-	if ( empty( $to ) ) {
+	if ( empty( $intended ) ) {
 		// Misconfigured form – log and bail.
 		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-			error_log( "[FNZ Forms] form '{$form_id}' has no 'to' address configured." ); // phpcs:ignore
+			error_log( "[FNZ Forms] form '{$form_id}' has no recipient configured." ); // phpcs:ignore
 		}
 		return false;
 	}
 
+	$redirect = fnz_forms_redirect_to();
+	$to       = $redirect ?: $intended;
+
 	$from_email = sanitize_email( $form['from_email'] ?? get_bloginfo( 'admin_email' ) );
 	$from_name  = sanitize_text_field( $form['from_name'] ?? get_bloginfo( 'name' ) );
-	$subject    = fnz_interpolate( $form['subject'] ?? "New form submission: {$form_id}", $data );
-	$body       = fnz_build_body( $data );
+
+	// {context} in the subject is the resolved label of the context, if any.
+	$tokens            = $data;
+	$tokens['context'] = [ 'label' => 'context', 'value' => $context['label'] ?? '' ];
+
+	$subject = fnz_interpolate( $form['subject'] ?? "New form submission: {$form_id}", $tokens );
+	$body    = fnz_build_body( $data, $context, $form, $redirect ? $intended : '' );
+
+	if ( $redirect ) {
+		$subject = '[TEST] ' . $subject;
+	}
 
 	$headers = [
 		'Content-Type: text/plain; charset=UTF-8',
@@ -83,7 +139,25 @@ function fnz_send_mail( array $form, string $form_id, array $data ): bool {
 		$headers[] = 'Reply-To: ' . $reply_to;
 	}
 
-	return wp_mail( $to, $subject, $body, $headers );
+	/** Last chance to change the message. */
+	$subject = (string) apply_filters( 'fnz_forms_mail_subject', $subject, $form_id, $data, $context );
+	$body    = (string) apply_filters( 'fnz_forms_mail_body',    $body,    $form_id, $data, $context );
+	$headers = (array)  apply_filters( 'fnz_forms_mail_headers', $headers, $form_id, $data, $context );
+
+	$sent = wp_mail( $to, $subject, $body, $headers );
+
+	if ( $sent ) {
+		/**
+		 * Fires after the notification was handed to wp_mail().
+		 *
+		 * @param string $form_id
+		 * @param array  $data
+		 * @param array  $context
+		 */
+		do_action( 'fnz_forms_sent', $form_id, $data, $context );
+	}
+
+	return $sent;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -91,26 +165,50 @@ function fnz_send_mail( array $form, string $form_id, array $data ): bool {
 /**
  * Replace {field_id} tokens in a string with their submitted values.
  * Example subject: "Contact from {firstname} – {email}"
+ * New lines are removed so a value can never add a header.
  */
 function fnz_interpolate( string $tpl, array $data ): string {
 	foreach ( $data as $id => $field ) {
-		$tpl = str_replace( '{' . $id . '}', $field['value'], $tpl );
+		$tpl = str_replace( '{' . $id . '}', str_replace( [ "\r", "\n" ], ' ', (string) $field['value'] ), $tpl );
 	}
 	return $tpl;
 }
 
 /**
  * Build a plain-text email body from the submitted fields.
+ *
+ * @param array  $data     Sanitized field data.
+ * @param array  $context  Resolved context, may be empty.
+ * @param array  $form     Form config (for overridable strings).
+ * @param string $intended The real recipient, only in test mode (so it is not lost).
  */
-function fnz_build_body( array $data ): string {
+function fnz_build_body( array $data, array $context = [], array $form = [], string $intended = '' ): string {
 	$lines = [];
+
+	if ( $intended ) {
+		$lines[] = '[TEST] ' . $intended;
+		$lines[] = '';
+	}
+
 	foreach ( $data as $field ) {
-		$value   = ( '1' === $field['value'] ) ? 'Yes' : $field['value'];
+		$value   = ( '1' === $field['value'] ) ? fnz_forms_string( 'yes', $form ) : $field['value'];
 		$lines[] = $field['label'] . ': ' . $value;
 	}
+
+	if ( $context ) {
+		$lines[] = '';
+		$lines[] = fnz_forms_string( 'context_heading', $form ) . ': ' . ( $context['label'] ?? '' );
+		if ( ! empty( $context['url'] ) ) {
+			$lines[] = $context['url'];
+		}
+		foreach ( (array) ( $context['lines'] ?? [] ) as $label => $value ) {
+			$lines[] = $label . ': ' . $value;
+		}
+	}
+
 	$lines[] = '';
 	$lines[] = '---';
-	$lines[] = 'Sent via FNZ Forms (' . home_url() . ')';
+	$lines[] = fnz_forms_string( 'sent_via', $form ) . ' (' . home_url() . ')';
 	return implode( "\n", $lines );
 }
 

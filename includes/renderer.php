@@ -65,44 +65,85 @@ function fnz_render_form( string $form_id, array $form ): string {
  */
 function fnz_render_field( string $form_id, array $f ): string {
 
-	$id          = esc_attr( $form_id . '_' . $f['id'] );
+	$id          = esc_attr( $form_id . '_' . ( $f['id'] ?? 'field' ) );
 	$name        = $id;
-	$label       = esc_html( $f['label']       ?? $f['id'] );
+	$label       = esc_html( $f['label']       ?? ( $f['id'] ?? '' ) );
 	$placeholder = esc_attr( $f['placeholder'] ?? '' );
 	$type        = $f['type']     ?? 'text';
 	$options     = $f['options']  ?? [];
 	$req_attr    = ! empty( $f['required'] ) ? ' required' : '';
+	$value       = esc_attr( $f['value'] ?? '' );
+	$extra       = ! empty( $f['readonly'] ) ? ' readonly' : '';
 
 	return match ( $type ) {
-		'textarea' => fnz_field_textarea( $id, $name, $label, $placeholder, $req_attr ),
+		'hidden'   => fnz_field_hidden( $id, $name, $f ),
+		'note'     => fnz_field_note( $f ),
+		'textarea' => fnz_field_textarea( $id, $name, $label, $placeholder, $req_attr, $value, $extra ),
 		'select'   => fnz_field_select(   $id, $name, $label, $options, $req_attr ),
 		'checkbox' => fnz_field_boolean( 'checkbox', $id, $name, $label, $req_attr ),
 		'radio'    => fnz_field_radio(    $id, $name, $label, $options, $req_attr ),
-		default    => fnz_field_input( $type, $id, $name, $label, $placeholder, $req_attr ),
+		default    => fnz_field_input( $type, $id, $name, $label, $placeholder, $req_attr, $value, $extra ),
 	};
 }
 
 // ── Individual field renderers ────────────────────────────────────────────────
 
 /** text | email | number | tel | url */
-function fnz_field_input( string $type, string $id, string $name, string $label, string $ph, string $req ): string {
+function fnz_field_input( string $type, string $id, string $name, string $label, string $ph, string $req, string $value = '', string $extra = '' ): string {
 	return <<<HTML
 <div class="form-group">
-	<input type="{$type}" id="{$id}" name="{$name}" value="" placeholder="{$ph}"{$req}>
+	<input type="{$type}" id="{$id}" name="{$name}" value="{$value}" placeholder="{$ph}"{$req}{$extra}>
 	<label for="{$id}">{$label}</label>
 </div>
 
 HTML;
 }
 
-function fnz_field_textarea( string $id, string $name, string $label, string $ph, string $req ): string {
+function fnz_field_textarea( string $id, string $name, string $label, string $ph, string $req, string $value = '', string $extra = '' ): string {
 	return <<<HTML
 <div class="form-group">
-	<textarea id="{$id}" name="{$name}" placeholder="{$ph}"{$req}></textarea>
+	<textarea id="{$id}" name="{$name}" placeholder="{$ph}"{$req}{$extra}>{$value}</textarea>
 	<label for="{$id}">{$label}</label>
 </div>
 
 HTML;
+}
+
+/**
+ * Hidden input. With "source": "page_url" the script fills it with the current address on submit.
+ */
+function fnz_field_hidden( string $id, string $name, array $f ): string {
+	$source = ! empty( $f['source'] ) ? ' data-fnz-source="' . esc_attr( $f['source'] ) . '"' : '';
+
+	return sprintf(
+		'<input type="hidden" id="%1$s" name="%2$s" value="%3$s"%4$s>' . "\n",
+		$id,
+		$name,
+		esc_attr( $f['value'] ?? '' ),
+		$source
+	);
+}
+
+/**
+ * Static text (no input), e.g. the privacy line. "html" may contain links and basic inline tags;
+ * {privacy_url} and {home_url} are replaced.
+ */
+function fnz_field_note( array $f ): string {
+	$html = (string) ( $f['html'] ?? esc_html( $f['label'] ?? '' ) );
+	$html = str_replace(
+		[ '{privacy_url}', '{home_url}' ],
+		[ esc_url( get_privacy_policy_url() ?: home_url( '/' ) ), esc_url( home_url( '/' ) ) ],
+		$html
+	);
+
+	$allowed = [
+		'a'      => [ 'href' => [], 'target' => [], 'rel' => [] ],
+		'strong' => [],
+		'em'     => [],
+		'br'     => [],
+	];
+
+	return '<p class="form-note">' . wp_kses( $html, $allowed ) . "</p>\n";
 }
 
 function fnz_field_select( string $id, string $name, string $label, array $options, string $req ): string {

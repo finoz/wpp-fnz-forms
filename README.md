@@ -106,7 +106,7 @@ Use `{field_id}` in the `subject` string to inject submitted values:
 
 ## Generated HTML
 
-No CSS is added by the plugin — all styling is up to the theme.
+The plugin loads a small stylesheet (`assets/fnz-forms.css`). A theme that styles the forms itself turns it off with `add_filter( 'fnz_forms_enqueue_style', '__return_false' );`.
 
 ```html
 <!-- text / email / number -->
@@ -197,6 +197,88 @@ The two methods can coexist on the same site: constants are useful on production
 
 ---
 
+## Hidden fields, notes, context and hooks (1.2)
+
+Everything here is optional: forms written for 1.1 work unchanged.
+
+### More field types and keys
+
+| Type / key        | Description                                                                                       |
+|-------------------|---------------------------------------------------------------------------------------------------|
+| `hidden`          | `<input type="hidden">`. With `"source": "page_url"` the script fills it with the current address at submit time (safe with caching). |
+| `note`            | Static text, no input. `"html"` may contain links, `<strong>`, `<em>`, `<br>`; `{privacy_url}` and `{home_url}` are replaced. |
+| `value`           | Initial value of a field.                                                                         |
+| `readonly`        | Renders `readonly` on `text`, `email`, `number` and `textarea`.                                   |
+
+### Context: what the request is about
+
+The page sets `data-fnz-context='{"type":"prodotto","id":123}'` on the form before it is submitted. The browser only sends the type and the ID; the plugin asks the theme to resolve them, so the visitor cannot change what appears as "regarding" in the email:
+
+```php
+add_filter( 'fnz_forms_context', function ( $resolved, array $ctx, string $form_id, array $form ) {
+	if ( 'prodotto' !== $ctx['type'] ) return $resolved;
+	return [
+		'label' => get_the_title( $ctx['id'] ),
+		'url'   => get_permalink( $ctx['id'] ),
+		'lines' => [ 'Codice' => get_post_meta( $ctx['id'], 'codice', true ) ],
+	];
+}, 10, 4 );
+```
+
+The email gets a "Regarding" block, and `{context}` in the `subject` is replaced with the label.
+
+### Recipients and test mode
+
+Settings > FNZ Forms > Recipients lets an administrator set the delivery address of each form without touching the JSON (several addresses: comma-separated). Empty = the `to` address in the configuration.
+
+On staging, define in `wp-config.php`:
+
+```php
+define( 'FNZ_FORMS_REDIRECT_TO', 'you@example.com' );
+```
+
+Every email then goes to that address only, the subject starts with `[TEST]` and the body shows the real recipient.
+
+### Fixed strings
+
+Messages that are not part of a field can be translated or reworded in the configuration, globally or per form:
+
+```json
+{
+  "strings": {
+    "security_failed":  "Controllo di sicurezza non superato.",
+    "required_missing": "Campi obbligatori mancanti: %s",
+    "network_error":    "Errore di rete. Riprova.",
+    "field_required":    "Campo obbligatorio.",
+    "field_invalid":     "Controlla questo valore.",
+    "yes":              "Sì",
+    "context_heading":  "Riferito a",
+    "sent_via":         "Inviato dal sito"
+  },
+  "forms": { }
+}
+```
+
+### Filters, actions and events
+
+| Name                         | Kind    | Purpose                                                                 |
+|------------------------------|---------|-------------------------------------------------------------------------|
+| `fnz_forms_config`           | filter  | Add or change forms in code (final say over database and file)          |
+| `fnz_forms_context`          | filter  | Resolve the context (see above)                                         |
+| `fnz_forms_recipient`        | filter  | Change the recipient(s) of a form                                       |
+| `fnz_forms_redirect_to`      | filter  | Same as the `FNZ_FORMS_REDIRECT_TO` constant                            |
+| `fnz_forms_mail_subject`, `fnz_forms_mail_body`, `fnz_forms_mail_headers` | filter | Last change to the email |
+| `fnz_forms_enqueue_style`    | filter  | Return `false` to skip the plugin stylesheet                            |
+| `fnz_forms_sent`             | action  | After the email was handed to `wp_mail()`                               |
+| `fnz-forms:success`, `fnz-forms:error` | JS event | Dispatched on the form (bubbles), `detail.message` holds the text |
+| `fnz-forms:invalid`          | JS event | Submit stopped by client-side validation                                |
+
+### Inline validation
+
+The form keeps `novalidate`: on submit the script checks every field with the browser's constraint validation (`required`, `type="email"`, ...), adds a `<p class="fnz-error" id="{field_id}_error">` inside the field's `.form-group`, sets `aria-invalid="true"` and `aria-describedby` on the field, and focuses the first invalid one. The error disappears as soon as the field becomes valid. Messages: strings `field_required` and `field_invalid`. Style `.fnz-error` and `[aria-invalid="true"]` in the theme.
+
+---
+
 ## Security
 
 ### JSON config file (if using file-based config)
@@ -275,6 +357,14 @@ add_filter( 'fnz_forms_config_path', fn() => '/var/secrets/my-forms.json' );
 ---
 
 ## Changelog
+
+### 1.2.0
+- Field types `hidden` and `note`; keys `value` and `readonly`.
+- Context resolved on the server (`data-fnz-context`, `fnz_forms_context`, `{context}` in the subject).
+- Per-form recipients in the admin; `FNZ_FORMS_REDIRECT_TO` test mode.
+- Fixed strings overridable through `strings` in the configuration.
+- Inline validation with per-field messages (`.fnz-error`, `aria-invalid`), event `fnz-forms:invalid`.
+- Filters `fnz_forms_config`, `fnz_forms_recipient`, `fnz_forms_mail_*`, `fnz_forms_enqueue_style`; action `fnz_forms_sent`; JS events `fnz-forms:success` and `fnz-forms:error`.
 
 ### 1.0.0
 Initial release.

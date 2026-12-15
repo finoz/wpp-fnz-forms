@@ -1,0 +1,15 @@
+.env
+
+# WordPress runtime (montati da Docker, non versionati)
+wp-content/uploads/
+wp-content/plugins/
+wp-content/cache/
+wp-content/upgrade/
+
+# Dump del database (contengono utenti e password) e credenziali FTP
+dist-db/
+.vscode/ftp-kr.json
+
+# OS
+.DS_Store
+Thumbs.db

@@ -75,6 +75,31 @@ add_action( 'admin_init', static function (): void {
 	exit;
 } );
 
+// ── Save: recipients ──────────────────────────────────────────────────────────
+
+add_action( 'admin_init', static function (): void {
+
+	if (
+		! isset( $_POST['fnz_save_recipients'] ) ||
+		! check_admin_referer( 'fnz_save_recipients', 'fnz_recipients_nonce' ) ||
+		! current_user_can( 'manage_options' )
+	) return;
+
+	$out = [];
+	foreach ( (array) ( $_POST['fnz_recipients'] ?? [] ) as $form_id => $value ) {
+		$list = fnz_forms_clean_addresses( wp_unslash( (string) $value ) );
+		// Empty = use the address from the form configuration.
+		if ( '' !== $list ) {
+			$out[ sanitize_key( $form_id ) ] = $list;
+		}
+	}
+
+	update_option( 'fnz_forms_recipients', $out, false );
+
+	wp_safe_redirect( add_query_arg( 'fnz_saved', 'recipients', wp_get_referer() ) . '#fnz-recipients' );
+	exit;
+} );
+
 // ── Save: SMTP settings ───────────────────────────────────────────────────────
 
 add_action( 'admin_init', static function (): void {
@@ -132,6 +157,7 @@ function fnz_forms_admin_page(): void {
 		match ( $_GET['fnz_saved'] ) {
 			'config' => print( '<div class="notice notice-success is-dismissible"><p>✓ Configuration saved.</p></div>' ),
 			'smtp'   => print( '<div class="notice notice-success is-dismissible"><p>✓ SMTP settings saved.</p></div>' ),
+			'recipients' => print( '<div class="notice notice-success is-dismissible"><p>✓ Recipients saved.</p></div>' ),
 			default  => printf(
 				'<div class="notice notice-error is-dismissible"><p>✗ Invalid JSON — %s</p></div>',
 				esc_html( get_transient( 'fnz_config_save_error' ) ?: 'unknown error' )
@@ -231,6 +257,40 @@ function fnz_forms_admin_page(): void {
 	// ═══════════════════════════════════════════════════════════════════════
 	// SECTION 2 – SMTP settings
 	// ═══════════════════════════════════════════════════════════════════════
+	// Recipients: where each form is delivered (overrides "to" in the JSON).
+	if ( $forms ) {
+		echo '<hr style="margin:2em 0"><h2 id="fnz-recipients">Recipients</h2>';
+		echo '<p style="color:#555;max-width:700px">Where each form is delivered. '
+			. 'Leave a field empty to use the <code>to</code> address from the form configuration. '
+			. 'Separate several addresses with a comma.</p>';
+
+		if ( fnz_forms_redirect_to() ) {
+			printf(
+				'<div class="notice notice-warning inline" style="margin:0 0 1.5em;max-width:700px"><p>⚠ Test mode: every email is redirected to <code>%s</code> and the subject starts with [TEST]. '
+				. 'Remove <code>FNZ_FORMS_REDIRECT_TO</code> from <code>wp-config.php</code> to deliver to the addresses below.</p></div>',
+				esc_html( fnz_forms_redirect_to() )
+			);
+		}
+
+		$overrides = get_option( 'fnz_forms_recipients', [] );
+		?>
+		<form method="post" action="<?php echo $page_url; ?>#fnz-recipients" style="max-width:560px">
+			<?php wp_nonce_field( 'fnz_save_recipients', 'fnz_recipients_nonce' ); ?>
+			<table class="form-table" style="margin-top:0">
+				<?php foreach ( $forms as $form_id => $form ) : ?>
+				<tr>
+					<th scope="row"><label for="fnz_rcpt_<?php echo esc_attr( $form_id ); ?>"><code><?php echo esc_html( $form_id ); ?></code></label></th>
+					<td><input type="text" id="fnz_rcpt_<?php echo esc_attr( $form_id ); ?>" name="fnz_recipients[<?php echo esc_attr( $form_id ); ?>]" class="regular-text"
+						value="<?php echo esc_attr( $overrides[ $form_id ] ?? '' ); ?>"
+						placeholder="<?php echo esc_attr( $form['to'] ?? '' ); ?>"></td>
+				</tr>
+				<?php endforeach; ?>
+			</table>
+			<p><button type="submit" name="fnz_save_recipients" class="button button-primary">Save recipients</button></p>
+		</form>
+		<?php
+	}
+
 	echo '<hr style="margin:2em 0"><h2 id="fnz-smtp">SMTP settings</h2>';
 
 	$constants_active = defined( 'FNZ_SMTP_HOST' );
